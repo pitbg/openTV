@@ -80,6 +80,17 @@ Los canales del VBox se incorporan al catálogo, **pero se prioriza la señal on
 
 **Compatibilidad especial para Firefox en macOS:** en algunos flujos H.264 el decodificador AppleVTDecoder de Firefox puede fallar aunque Safari los reproduzca (error `ffffdcf7`; véase [Mozilla 1709081](https://bugzilla.mozilla.org/show_bug.cgi?id=1709081)). Si Firefox informa `MediaMSEError` con la señal local original, openTV **reintenta una vez** con `/api/vbox/stream/<canal>?video=progressive`: FFmpeg reconstruye el vídeo como H.264 Baseline progresivo a 720p y mantiene AAC. Esta alternativa utiliza más recursos y puede introducir latencia; Safari y los navegadores que admitan la señal original no la utilizan. Probado en el VBox real con Firefox y Safari.
 
+### Comprobar el cierre de FFmpeg
+
+Al cambiar de canal o cerrar la pestaña, openTV cierra las tuberías y envía `SIGTERM` al FFmpeg de esa sesión. Si el proceso sigue vivo tres segundos después, envía `SIGKILL`. Los registros muestran el inicio y el fin de cada proceso con su PID. Un cierre con `motivo=desconexión` es normal al hacer zapping.
+
+Para comprobarlo, abre varios canales TDT de forma sucesiva, cierra el reproductor y espera unos segundos. Si no quedan espectadores de TDT, el recuento debe volver a cero. Sustituye `opentv` si has cambiado el nombre del contenedor.
+
+```bash
+docker logs --since 5m opentv 2>&1 | grep 'VBox FFmpeg'
+docker top opentv -eo pid,comm | awk '$2 == "ffmpeg" {n++} END {print n+0}'
+```
+
 ### Aceleración Intel Quick Sync (VA-API, opcional)
 
 En Linux, algunas GPU Intel pueden codificar H.264 sin sobrecargar tanto la CPU. Por ejemplo, la **Intel UHD Graphics 630 (Coffee Lake)** expone H.264 mediante `VAEntrypointEncSliceLP`, el modo de bajo consumo: FFmpeg debe usar `h264_vaapi -low_power 1`. openTV mantiene por defecto `libx264`, que ya funciona; **solo el vídeo de compatibilidad (`?video=progressive`)** usa GPU cuando activas el overlay. Los canales que Safari reproduce directamente siguen copiando el vídeo original.

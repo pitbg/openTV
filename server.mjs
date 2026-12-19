@@ -12,6 +12,7 @@ import { createVBoxService, mergeVBoxChannels, VBoxError } from './lib/vbox.mjs'
 import { createEpgService } from './lib/epg.mjs';
 import { createLaSeptimaEmbedService, LaSeptimaEmbedError } from './lib/la-septima.mjs';
 import { vboxFfmpegArgs } from './lib/ffmpeg-args.mjs';
+import { pipeFfmpeg } from './lib/ffmpeg-stream.mjs';
 import { renderSocialHtml } from './lib/social-meta.mjs';
 
 const root = resolve(fileURLToPath(new URL('./public/', import.meta.url)));
@@ -106,6 +107,7 @@ async function proxyVBox(request, response, channelId, transcodeVideo = false) {
   let streamUrl;
   try { streamUrl = await vbox.getStreamUrl(channelId); }
   catch (error) { return reply(response, 404, { error: error instanceof VBoxError ? error.message : 'No se ha encontrado el canal local.' }); }
+  if (response.destroyed) return;
   if (request.method === 'HEAD') {
     response.writeHead(200, { 'Content-Type': 'video/mp2t' });
     return response.end();
@@ -125,7 +127,8 @@ async function proxyVBox(request, response, channelId, transcodeVideo = false) {
     stream.pipe(response);
   } catch (error) {
     controller.abort();
-    if (response.headersSent) { if (!response.destroyed) response.destroy(); return; }
+    if (response.destroyed) return;
+    if (response.headersSent) return response.destroy();
     return reply(response, 502, { error: error instanceof VBoxError ? error.message : 'No hay conexión con el streaming del VBox.' });
   }
 }
@@ -146,12 +149,18 @@ async function proxyVBoxWithAac(response, streamUrl, body, controller, transcode
     : ['cpu'];
   let currentBody = body;
   for (let index = 0; index < encoders.length; index++) {
+    if (response.destroyed || controller.signal.aborted) return;
     const encoder = encoders[index];
     try {
-      await streamWithFfmpeg(response, currentBody, controller, encoder, transcodeVideo);
+      const input = Readable.fromWeb(currentBody);
+      const ffmpeg = spawn('ffmpeg', vboxFfmpegArgs({ transcodeVideo, encoder, vaapiDevice: vboxVaapiDevice }), {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ...(encoder.startsWith('vaapi') ? { LIBVA_DRIVER_NAME: encoder === 'vaapi-full' ? 'i965' : 'iHD' } : {}) }
+      });
+      await pipeFfmpeg(input, ffmpeg, response, transcodeVideo ? encoder : 'copy');
       return;
     } catch (error) {
-      if (controller.signal.aborted || response.headersSent) return;
+      if (response.destroyed || controller.signal.aborted || response.headersSent) return;
       if (index === encoders.length - 1) throw error;
       console.warn(`VBox FFmpeg ${encoder} no disponible; reintentando con ${encoders[index + 1]}:`, error.message.slice(-500));
       const upstream = await fetch(streamUrl, { signal: controller.signal, redirect: 'error', headers: { Accept: 'video/mp2t, */*', 'Accept-Encoding': 'identity' } });
@@ -159,59 +168,6 @@ async function proxyVBoxWithAac(response, streamUrl, body, controller, transcode
       currentBody = upstream.body;
     }
   }
-}
-
-function streamWithFfmpeg(response, body, controller, encoder, transcodeVideo) {
-  return new Promise((resolve, reject) => {
-    const ffmpeg = spawn('ffmpeg', vboxFfmpegArgs({ transcodeVideo, encoder, vaapiDevice: vboxVaapiDevice }), {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(encoder.startsWith('vaapi') ? { LIBVA_DRIVER_NAME: encoder === 'vaapi-full' ? 'i965' : 'iHD' } : {}) }
-    });
-    const input = Readable.fromWeb(body);
-    let lastError = '';
-    let started = false;
-    let failed = false;
-
-    const fail = () => {
-      if (failed || response.destroyed || controller.signal.aborted) return;
-      failed = true;
-      ffmpeg.kill('SIGTERM');
-      input.destroy();
-      response.off('close', stop);
-      const error = new Error(lastError || 'FFmpeg no ha producido señal de vídeo.');
-      if (!started) reject(error);
-      else { console.error('VBox FFmpeg:', error.message.slice(-500)); response.destroy(); }
-    };
-    const stop = () => {
-      ffmpeg.kill('SIGTERM');
-      input.destroy();
-      if (!started) reject(new Error('El cliente ha cerrado el stream.'));
-    };
-
-    ffmpeg.stderr.on('data', chunk => { lastError = (lastError + chunk.toString()).slice(-1500); });
-    ffmpeg.once('error', fail);
-    ffmpeg.stdout.once('data', chunk => {
-      if (response.destroyed || controller.signal.aborted) return;
-      started = true;
-      response.writeHead(200, {
-        'Content-Type': 'video/mp2t',
-        'Cache-Control': 'no-store',
-        'X-Accel-Buffering': 'no',
-        'X-OpenTV-Video-Encoder': transcodeVideo ? encoder : 'copy'
-      });
-      response.write(chunk);
-      ffmpeg.stdout.pipe(response);
-      resolve();
-    });
-    ffmpeg.once('close', code => {
-      if (!started || code !== 0) fail();
-      else if (!response.writableEnded && !response.destroyed) response.end();
-    });
-    response.once('close', stop);
-    input.on('error', () => { if (!controller.signal.aborted) fail(); });
-    ffmpeg.stdin.on('error', error => { if (error.code !== 'EPIPE' && !controller.signal.aborted) fail(); });
-    input.pipe(ffmpeg.stdin);
-  });
 }
 
 function reply(response, code, body) {
